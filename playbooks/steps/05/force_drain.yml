@@ -1,0 +1,83 @@
+---
+# ============================================================================
+# steps/05/force_drain.yml - forcefully drain a stalled worker/infra node
+# ============================================================================
+# Targets: Ansible 2.7.17 (test) / 2.14.18 (prod)
+# MIGRATION 2.14: No changes needed.
+#
+# Used by: steps/05/poll.yml (when auto_force_drain_stalled_node is true).
+# Input (loop var): drain_node {name, role, pool, minutes_stuck}
+# Cluster write:
+#   oc adm drain node/<node> --ignore-daemonsets --delete-emptydir-data \
+#     --force --disable-eviction --timeout=<force_drain_timeout_seconds>s
+# Safety guards (defense in depth):
+#   - auto_force_drain_stalled_node must be true (default false in vars/upgrade.yml)
+#   - never in dry_run mode
+#   - worker and infra nodes only (master / control-plane nodes are excluded)
+#   - runs at most once per stalled node per Phase 05 watch; failures are logged
+#     and reported without halting monitoring so the watch continues.
+# Outputs: appends to force_drain_attempted, watch_forced_drains,
+#          progress_forced_drains, and forced_node_drains.
+# ============================================================================
+
+- name: "Force drain ({{ drain_node.name }}): Guard and drain stalled node"
+  when:
+    - auto_force_drain_stalled_node | default(false) | bool
+    - not (dry_run | default(false) | bool)
+    - (drain_node.role | default('worker')) != 'master'
+    - (drain_node.pool | default('worker')) != 'master'
+    - drain_node.name not in (force_drain_attempted | default([]))
+  block:
+    # Why: --disable-eviction deletes pods bypassing PodDisruptionBudgets; native
+    #      --timeout aborts after 5 min (300s) and outer GNU timeout prevents oc
+    #      from hanging the Ansible task indefinitely.
+    - name: "Force drain ({{ drain_node.name }}): Run oc adm drain"
+      shell: |
+        set -o pipefail
+        node={{ drain_node.name | quote }}
+        to={{ [force_drain_timeout_seconds | default(300) | int, 1] | max }}
+        timeout "$((to + 30))" oc adm drain "node/$node" --ignore-daemonsets --delete-emptydir-data --force --disable-eviction --timeout="${to}s" 2>&1
+      args:
+        executable: /bin/bash
+      register: force_drain_raw
+      changed_when: force_drain_raw.rc == 0
+      failed_when: false
+
+    - name: "Force drain ({{ drain_node.name }}): Build drain record"
+      set_fact:
+        force_drain_record:
+          node: "{{ drain_node.name }}"
+          role: "{{ drain_node.role | default('worker') }}"
+          pool: "{{ drain_node.pool | default('worker') }}"
+          watch_label: "{{ monitor_label | default('watch') }}"
+          minutes_stuck: "{{ drain_node.minutes_stuck | default(node_stall_threshold_minutes | default(30)) | int }}"
+          status: "{{ 'AUTO-FIXED' if ((force_drain_raw.rc | default(1) | int) == 0) else 'FIX-FAILED' }}"
+          detail: >-
+            {{ 'oc adm drain node/' ~ drain_node.name
+               ~ ' --ignore-daemonsets --delete-emptydir-data --force --disable-eviction --timeout='
+               ~ ([force_drain_timeout_seconds | default(300) | int, 1] | max) ~ 's '
+               ~ ('succeeded' if ((force_drain_raw.rc | default(1) | int) == 0)
+                  else ('timed out (rc 124)' if ((force_drain_raw.rc | default(1) | int) == 124)
+                        else ('failed (rc ' ~ (force_drain_raw.rc | default(1)) ~ ')')))
+               ~ ' after ' ~ (drain_node.minutes_stuck | default(node_stall_threshold_minutes | default(30))) ~ ' min stuck draining'
+               ~ ((': ' ~ (((force_drain_raw.stdout_lines | default([]))[-4:] | join(' | ')) | regex_replace('[\r\n]+', ' ') | trim | truncate(260)))
+                  if (((force_drain_raw.stdout_lines | default([]))[-4:] | join(' | ') | trim | length) > 0) else '') }}
+
+    - name: "Force drain ({{ drain_node.name }}): Record outcome"
+      set_fact:
+        force_drain_attempted: "{{ (force_drain_attempted | default([])) + [drain_node.name] }}"
+        watch_forced_drains: "{{ (watch_forced_drains | default([])) + [force_drain_record] }}"
+        progress_forced_drains: "{{ (watch_forced_drains | default([])) + [force_drain_record] }}"
+        forced_node_drains: "{{ (forced_node_drains | default([])) + [force_drain_record] }}"
+
+    - name: "Force drain ({{ drain_node.name }}): Log outcome"
+      include_tasks: "{{ playbook_dir }}/steps/common/log_event.yml"
+      vars:
+        event_status: "{{ 'AUTO-FIX' if force_drain_record.status == 'AUTO-FIXED' else 'FIX-FAILED' }}"
+        event_task: "Phase 05 forced drain ({{ drain_node.name }})"
+        event_reason: "{{ force_drain_record.status }} after {{ force_drain_record.minutes_stuck }} min stuck draining"
+        event_observed: "{{ force_drain_record.detail }}"
+
+    - name: "Force drain ({{ drain_node.name }}): Show result"
+      debug:
+        msg: "[{{ force_drain_record.status }}] {{ force_drain_record.detail }}"

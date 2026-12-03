@@ -1,601 +1,289 @@
 #!/usr/bin/env bash
-# =============================================================================
-# 00_Run.sh — CLI Entrypoint for ARO Cluster Upgrade Automation
-# =============================================================================
-# Targets: Bash 4+ on RHEL 8
-# MIGRATION 2.14: No Bash changes needed; Ansible version is detected and
-#                 displayed in the confirmation summary for operator awareness.
+# ============================================================================
+# 00_Run.sh - START HERE
+# ============================================================================
+# Runs the ARO cluster upgrade in one go:
+#   1. checks the tools on the jump server
+#   2. asks (or takes from the flags) the cluster, the run mode and the upgrade path
+#   3. shows what will happen and asks for confirmation
+#      (PROD runs that change the cluster need the word UPGRADE typed in)
+#   4. locks the cluster so only one run can touch it at a time
+#   5. keeps the logs of the cluster's last runs in logs/ (log_keep_runs, this run
+#      included) and deletes its older ones
+#   6. runs main.yml, keeping the console in logs/<cluster>_<timestamp>.txt
+#   7. exits with the code the playbook wrote (see --help)
 #
-# Responsibilities:
-#   1. Derive every path from this script's location (nothing machine-specific).
-#   2. Create logs/, output/, snapshots/ if missing.
-#   3. Read cluster_name and upgrade_path from vars/upgrade.yml by default.
-#   4. Support optional CLI overrides via --cluster <name> and --path "4.18.x,4.19.x".
-#   5. Print a confirmation summary and require explicit 'y' (--yes to skip).
-#   6. Run main.yml with live output tee'd to logs/<cluster>_<timestamp>.txt.
-#   7. Return deterministic exit codes.
-#
-# Exit codes:
-#   0  — Success (all phases completed)
-#   1  — Usage / argument error
-#   2  — User cancelled at confirmation
-#   3  — Missing cluster or upgrade path configuration
-#   10 — Prevalidation failure
-#   20 — Upgrade / phase failure
-#   30 — Timeout
-#   99 — Unknown / unexpected error
-# =============================================================================
-
+# Run modes:
+#   upgrade     (default) the full upgrade: phases 01, 02, 03, 04, 06, 07
+#               (05 watches the node rollouts of 03 and every hop of 04)
+#   dry-run     the same steps, read-only - nothing on the cluster is changed
+#   pre-check   phases 01-03: prechecks and the pre-upgrade changes (unpausing
+#               pools, cgroup v2 - nodes may reboot, operator upgrades, admin-ack),
+#               no cluster update
+#   post-check  phase 06 only, against the version the cluster is on now
+# To resume after a failure, run the same command again: an update that is still
+# running (or whose nodes are still updating) is watched to the end first, then the
+# prechecks run and hops already done are skipped.
+# ============================================================================
 set -euo pipefail
 
-# ---------------------------------------------------------------------------
-# Colour helpers (terminal only — never written to logs)
-# ---------------------------------------------------------------------------
-if [[ -t 1 ]]; then
-    C_GREEN='\033[0;32m'
-    C_AMBER='\033[0;33m'
-    C_RED='\033[0;31m'
-    C_BLUE='\033[0;34m'
-    C_CYAN='\033[0;36m'
-    C_MAGENTA='\033[0;35m'
-    C_BOLD='\033[1m'
-    C_RESET='\033[0m'
-else
-    C_GREEN='' C_AMBER='' C_RED='' C_BLUE='' C_CYAN='' C_MAGENTA='' C_BOLD='' C_RESET=''
-fi
+cd "$(dirname "${BASH_SOURCE[0]}")"
+mkdir -p logs output snapshots
 
-msg_ok()   { printf "${C_GREEN}✅ %s${C_RESET}\n" "$1"; }
-msg_warn() { printf "${C_AMBER}⚠️  %s${C_RESET}\n" "$1"; }
-msg_err()  { printf "${C_RED}❌ %s${C_RESET}\n" "$1" >&2; }
-msg_info() { printf "${C_CYAN}ℹ️  %s${C_RESET}\n" "$1"; }
-msg_step() { printf "\n${C_BLUE}${C_BOLD}▶ %s${C_RESET}\n" "$1"; }
-
-# ---------------------------------------------------------------------------
-# Banner
-# ---------------------------------------------------------------------------
-print_banner() {
-    printf "${C_MAGENTA}${C_BOLD}"
-    cat << "EOF"
-    ___    ____  ____     ____  __                              
-   /   |  / __ \/ __ \   / __ \/ /_  ____ _________  _____      
-  / /| | / /_/ / / / /  / /_/ / __ \/ __ `/ ___/ _ \/ ___/      
- / ___ |/ _, _/ /_/ /  / ____/ / / / /_/ / /  /  __(__  )       
-/_/  |_/_/ |_|\____/  /_/   /_/ /_/\__,_/_/   \___/____/        
-                                                                
-EOF
-    printf "${C_RESET}"
-    printf "${C_CYAN}${C_BOLD}      ARO Cluster Upgrade Automation Entrypoint ${C_RESET}\n\n"
-}
-
-# ---------------------------------------------------------------------------
-# Path bootstrap — everything derives from script location
-# ---------------------------------------------------------------------------
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOG_DIR="${SCRIPT_DIR}/logs"
-OUTPUT_DIR="${SCRIPT_DIR}/output"
-SNAPSHOT_DIR="${SCRIPT_DIR}/snapshots"
-VARS_UPGRADE_FILE="${SCRIPT_DIR}/vars/upgrade.yml"
-
-# Create output directories if missing
-mkdir -p "${LOG_DIR}" "${OUTPUT_DIR}" "${SNAPSHOT_DIR}"
-
-# ---------------------------------------------------------------------------
-# Defaults
-# ---------------------------------------------------------------------------
-CLUSTER_NAME=""
-UPGRADE_PATH_RAW=""
-DRY_RUN=false
-AUTO_YES=false
-SKIP_PATH_MENU=false
-CLUSTER_SOURCE="vars/upgrade.yml"
-PATH_SOURCE="vars/upgrade.yml"
-
-# ---------------------------------------------------------------------------
-# Usage
-# ---------------------------------------------------------------------------
 usage() {
-    print_banner
-    cat <<EOF
-${C_BOLD}Usage:${C_RESET} $(basename "$0") [OPTIONS]
+    cat <<'EOF'
+Usage: ./00_Run.sh [options]
 
-${C_BOLD}Options:${C_RESET}
-  ${C_CYAN}--cluster${C_RESET}  <name>             Optional override for target cluster (default: reads vars/upgrade.yml)
-  ${C_CYAN}--path${C_RESET}     "4.18.x,4.19.x"    Optional override for upgrade path (bypasses selection menu)
-  ${C_CYAN}--dry-run${C_RESET}                     Validate + prevalidation only; no upgrade trigger
-  ${C_CYAN}--yes${C_RESET}                         Skip confirmation prompt
-  ${C_CYAN}--no-menu${C_RESET}                     Skip the upgrade path selection menu; use configured default
-  ${C_CYAN}-h, --help${C_RESET}                    Show this help and exit
+  -c, --cluster NAME     cluster from vars/secrets.yml (asked if not given)
+  -p, --path X.Y.Z,...   upgrade path, e.g. 4.15.35,4.16.18 (default: cluster_upgrade_paths in vars/upgrade.yml)
+  -d, --dry-run          read-only run of every phase; nothing on the cluster is changed
+      --pre-check        phases 01-03 only: prechecks and the pre-upgrade changes
+                         (cgroup v2 / unpausing pools can reboot nodes), no upgrade
+      --post-check       phase 06 only, against the current cluster version
+  -y, --yes              do not ask for confirmation (PROD changes still need UPGRADE typed)
+  -r, --resume           accepted for habit; every run resumes on its own (a running update is
+                         watched to the end first, finished hops are skipped)
+  -m, --mail-to LIST     send the summary/heartbeat mails to these addresses (comma-separated);
+                         alerts still also go to alert_mail_to
+  -v, --verbose          verbose Ansible output
+  -h, --help             this help
 
-${C_BOLD}Configuration:${C_RESET}
-  Both target cluster name and version sequences can be defined directly
-  in '${VARS_UPGRADE_FILE}'. When configured there, you can run simply with:
-    $(basename "$0")
-    $(basename "$0") --yes
+Exit codes:
+  0 success   1 bad option, missing tool or cluster already locked   2 cancelled
+  5 login or Phase 01 (path)   10 Phase 02 (prechecks)   15 Phase 03 (pre-upgrade changes)
+  20 hop failed (Phase 04)   30 hop stopped progressing / timed out (Phase 05)
+  25 Phase 06 (postchecks)   35 Phase 07 (operators)   99 other error
 
-${C_BOLD}Examples:${C_RESET}
-  $(basename "$0")                                     # Reads cluster and path; shows selection menu
-  $(basename "$0") --cluster aro-prod-01               # Overrides cluster, shows selection menu
-  $(basename "$0") --cluster aro-prod-01 --path "4.14.40,4.15.35" # Full CLI override (no menu)
-  $(basename "$0") --no-menu                           # Use configured default path, skip menu
-  $(basename "$0") --dry-run                           # Test mode with prevalidation only
-
-${C_BOLD}Exit codes:${C_RESET}
-  ${C_GREEN}0   Success${C_RESET}               ${C_RED}10  Prevalidation failure${C_RESET}
-  ${C_RED}1   Usage/argument error${C_RESET}   ${C_RED}20  Upgrade/phase failure${C_RESET}
-  ${C_AMBER}2   User cancelled${C_RESET}         ${C_RED}30  Timeout${C_RESET}
-  ${C_RED}3   Missing configuration${C_RESET}  ${C_RED}99  Unknown error${C_RESET}
+Examples:
+  ./00_Run.sh
+  ./00_Run.sh --cluster cluster_d01 --dry-run
+  ./00_Run.sh --cluster cluster_d01 --path 4.15.35,4.16.18
 EOF
 }
 
-# ---------------------------------------------------------------------------
-# Argument parsing
-# ---------------------------------------------------------------------------
+die() { echo "ERROR: $*" >&2; exit "${2:-1}"; }
+
+# ----------------------------------------------------------------------------
+# Options
+# ----------------------------------------------------------------------------
+CLUSTER=""
+HOPS=""
+MODE=""
+YES=false
+MAIL_TO=""
+VERBOSE=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --cluster)
-            [[ -z "${2:-}" ]] && { msg_err "--cluster requires a value"; exit 1; }
-            CLUSTER_NAME="$2"
-            CLUSTER_SOURCE="CLI argument (--cluster)"
-            shift 2 ;;
-        --path)
-            [[ -z "${2:-}" ]] && { msg_err "--path requires a value"; exit 1; }
-            UPGRADE_PATH_RAW="$2"
-            PATH_SOURCE="CLI argument (--path)"
-            SKIP_PATH_MENU=true
-            shift 2 ;;
-        --dry-run)
-            DRY_RUN=true; shift ;;
-        --yes)
-            AUTO_YES=true; shift ;;
-        --no-menu)
-            SKIP_PATH_MENU=true; shift ;;
-        -h|--help)
-            usage; exit 0 ;;
-        *)
-            msg_err "Unknown option: $1"
-            usage; exit 1 ;;
+        -c|--cluster)  CLUSTER="${2:-}"; [[ -n "$CLUSTER" ]] || die "--cluster needs a name"; shift 2 ;;
+        -p|--path)     HOPS="${2:-}"; [[ -n "$HOPS" ]] || die "--path needs versions"; shift 2 ;;
+        -d|--dry-run)  MODE="dry-run"; shift ;;
+        --pre-check)   MODE="pre-check"; shift ;;
+        --post-check)  MODE="post-check"; shift ;;
+        -y|--yes)      YES=true; shift ;;
+        -r|--resume)   echo "Note: every run resumes on its own - a running update is watched to the end first, hops already done are skipped."; shift ;;
+        -m|--mail-to)  MAIL_TO="${2:-}"; [[ -n "$MAIL_TO" ]] || die "--mail-to needs an address"; shift 2 ;;
+        -v|--verbose)  VERBOSE=(-v); shift ;;
+        -h|--help)     usage; exit 0 ;;
+        *)             die "unknown option '$1' (see --help)" ;;
     esac
 done
+INTERACTIVE=false
+[[ -t 0 ]] && INTERACTIVE=true
 
-print_banner
-msg_step "Initialization & Validation"
-
-# ---------------------------------------------------------------------------
-# Resolve Cluster Name (from CLI override or vars/upgrade.yml)
-# ---------------------------------------------------------------------------
-if [[ -z "${CLUSTER_NAME}" && -f "${VARS_UPGRADE_FILE}" ]]; then
-    # Try Python YAML parser first
-    if command -v python3 &>/dev/null; then
-        CLUSTER_NAME="$(python3 -c "
-import yaml
-try:
-    with open('${VARS_UPGRADE_FILE}', 'r', encoding='utf-8') as f:
-        data = yaml.safe_load(f) or {}
-    print(str(data.get('cluster_name', '')).strip())
-except Exception:
-    pass
-" 2>/dev/null || true)"
-    elif command -v python &>/dev/null; then
-        CLUSTER_NAME="$(python -c "
-import yaml
-try:
-    with open('${VARS_UPGRADE_FILE}', 'r', encoding='utf-8') as f:
-        data = yaml.safe_load(f) or {}
-    print(str(data.get('cluster_name', '')).strip())
-except Exception:
-    pass
-" 2>/dev/null || true)"
-    fi
-
-    # Fallback to awk/sed parser if python not available
-    if [[ -z "${CLUSTER_NAME}" ]]; then
-        CLUSTER_NAME="$(awk '
-            /^cluster_name:/ {
-                sub(/^cluster_name:[[:space:]]*/, "");
-                gsub(/[\"'\'']/,"");
-                sub(/[[:space:]]*#.*/, "");
-                print $0;
-                exit
-            }
-        ' "${VARS_UPGRADE_FILE}" || true)"
-    fi
-
-    if [[ -n "${CLUSTER_NAME}" ]]; then
-        CLUSTER_SOURCE="vars/upgrade.yml"
-    fi
-fi
-
-# If cluster name is still empty, prompt interactively
-if [[ -z "${CLUSTER_NAME}" ]]; then
-    msg_warn "No cluster_name configured in ${VARS_UPGRADE_FILE}."
-    printf "${C_BOLD}Enter target cluster name: ${C_RESET}"
-    read -r CLUSTER_NAME
-    [[ -z "${CLUSTER_NAME}" ]] && { echo ""; msg_err "Cluster name cannot be empty. Define it in vars/upgrade.yml or via --cluster."; exit 3; }
-    CLUSTER_SOURCE="Interactive input"
-fi
-
-# ---------------------------------------------------------------------------
-# Resolve Upgrade Path (from CLI override or vars/upgrade.yml)
-# ---------------------------------------------------------------------------
-UPGRADE_HOPS=()
-
-if [[ -n "${UPGRADE_PATH_RAW}" ]]; then
-    # Provided via CLI --path argument — skip menu
-    IFS=',' read -ra RAW_HOPS <<< "${UPGRADE_PATH_RAW}"
-    for hop in "${RAW_HOPS[@]}"; do
-        trimmed="$(echo "${hop}" | xargs)"
-        [[ -n "${trimmed}" ]] && UPGRADE_HOPS+=("${trimmed}")
-    done
-else
-    # ---------------------------------------------------------------------------
-    # Build the full catalogue of available upgrade paths from vars/upgrade.yml
-    # ---------------------------------------------------------------------------
-    # MENU_PATH_LABELS : human-readable label for each path option
-    # MENU_PATH_VALUES : comma-separated version string for each option
-    MENU_PATH_LABELS=()
-    MENU_PATH_VALUES=()
-
-    if [[ -f "${VARS_UPGRADE_FILE}" ]]; then
-        if command -v python3 &>/dev/null; then
-            # Parse all paths via Python (most reliable with YAML)
-            CATALOGUE_JSON="$(python3 -c "
-import yaml, json
-try:
-    with open('${VARS_UPGRADE_FILE}', 'r', encoding='utf-8') as f:
-        data = yaml.safe_load(f) or {}
-    catalogue = []
-    # 1. Global upgrade_path
-    global_path = data.get('upgrade_path', []) or []
-    if isinstance(global_path, list) and global_path:
-        catalogue.append({'label': 'Global path (upgrade_path)',
-                          'versions': [str(v).strip() for v in global_path if str(v).strip()]})
-    # 2. Per-cluster paths
-    per_cluster = data.get('cluster_upgrade_paths', {}) or {}
-    if isinstance(per_cluster, dict):
-        for cluster_key in sorted(per_cluster.keys()):
-            path_list = per_cluster[cluster_key] or []
-            if isinstance(path_list, list) and path_list:
-                catalogue.append({'label': 'Per-cluster: ' + str(cluster_key),
-                                  'versions': [str(v).strip() for v in path_list if str(v).strip()]})
-    print(json.dumps(catalogue))
-except Exception as e:
-    print('[]')
-" 2>/dev/null || echo '[]')"
-
-            if command -v python3 &>/dev/null && [[ -n "${CATALOGUE_JSON}" && "${CATALOGUE_JSON}" != '[]' ]]; then
-                # Parse catalogue JSON into shell arrays
-                ENTRY_COUNT="$(python3 -c "import json,sys; d=json.loads(sys.stdin.read()); print(len(d))" <<< "${CATALOGUE_JSON}" 2>/dev/null || echo 0)"
-                for (( ci=0; ci<ENTRY_COUNT; ci++ )); do
-                    lbl="$(python3 -c "import json,sys; d=json.loads(sys.stdin.read()); print(d[${ci}]['label'])" <<< "${CATALOGUE_JSON}" 2>/dev/null || true)"
-                    vers="$(python3 -c "import json,sys; d=json.loads(sys.stdin.read()); print(','.join(d[${ci}]['versions']))" <<< "${CATALOGUE_JSON}" 2>/dev/null || true)"
-                    [[ -n "${lbl}" && -n "${vers}" ]] && MENU_PATH_LABELS+=("${lbl}") && MENU_PATH_VALUES+=("${vers}")
-                done
-            fi
-        fi
-
-        # Fallback: awk-based global upgrade_path parse if Python unavailable or catalogue is empty
-        if [[ ${#MENU_PATH_VALUES[@]} -eq 0 ]]; then
-            AWK_PATH="$(awk '
-                /^upgrade_path:/ { in_path=1; next }
-                /^[a-zA-Z0-9_]+:/ && in_path { in_path=0 }
-                in_path && /^[[:space:]]*-[[:space:]]*/ {
-                    sub(/^[[:space:]]*-[[:space:]]*/, "");
-                    gsub(/[\"'\'']/,"");
-                    sub(/[[:space:]]*#.*/, "");
-                    if (length($0) > 0) print $0
-                }
-            ' "${VARS_UPGRADE_FILE}" | tr '\n' ',' | sed 's/,$//' || true)"
-            if [[ -n "${AWK_PATH}" ]]; then
-                MENU_PATH_LABELS+=("Global path (upgrade_path)")
-                MENU_PATH_VALUES+=("${AWK_PATH}")
-            fi
-        fi
-    fi
-
-    # ---------------------------------------------------------------------------
-    # Interactive upgrade path selection menu
-    # ---------------------------------------------------------------------------
-    if [[ "${SKIP_PATH_MENU}" != true && ${#MENU_PATH_VALUES[@]} -gt 0 ]]; then
-        msg_step "Upgrade Path Selection"
-        echo ""
-
-        # Determine the currently active path for this cluster (for highlighting)
-        ACTIVE_PATH_CSV=""
-        if command -v python3 &>/dev/null && [[ -f "${VARS_UPGRADE_FILE}" ]]; then
-            ACTIVE_PATH_CSV="$(python3 -c "
-import yaml
-try:
-    with open('${VARS_UPGRADE_FILE}', 'r', encoding='utf-8') as f:
-        data = yaml.safe_load(f) or {}
-    hops = (data.get('cluster_upgrade_paths', {}) or {}).get('${CLUSTER_NAME}', []) or data.get('upgrade_path', [])
-    if isinstance(hops, list) and hops:
-        print(','.join([str(h).strip() for h in hops if str(h).strip()]))
-except Exception:
-    pass
-" 2>/dev/null || true)"
-        fi
-
-        MENU_W=72
-        MENU_HLINE=$(printf '─%.0s' $(seq 1 $MENU_W))
-        printf "${C_CYAN}╭${MENU_HLINE}╮${C_RESET}\n"
-        printf "${C_CYAN}│${C_RESET} ${C_BOLD}%-$((MENU_W - 2))s${C_RESET} ${C_CYAN}│${C_RESET}\n" " Available Upgrade Paths — Select one to use"
-        printf "${C_CYAN}├${MENU_HLINE}┤${C_RESET}\n"
-
-        for (( mi=0; mi<${#MENU_PATH_VALUES[@]}; mi++ )); do
-            idx=$(( mi + 1 ))
-            lbl="${MENU_PATH_LABELS[$mi]}"
-            vers="${MENU_PATH_VALUES[$mi]}"
-            # Format versions as arrow-separated hops for readability
-            vers_display="$(echo "${vers}" | sed 's/,/ → /g')"
-            # Truncate if too long for box
-            max_vlen=$(( MENU_W - 10 ))
-            if [[ ${#vers_display} -gt $max_vlen ]]; then
-                vers_display="${vers_display:0:$((max_vlen - 3))}..."
-            fi
-            # Highlight if this is the currently configured path for the cluster
-            if [[ "${vers}" == "${ACTIVE_PATH_CSV}" ]]; then
-                STAR="${C_GREEN}★${C_RESET}"
-                printf "${C_CYAN}│${C_RESET} ${STAR} ${C_GREEN}${C_BOLD}%2d)${C_RESET} %-$((MENU_W - 8))s ${C_CYAN}│${C_RESET}\n" "${idx}" "${lbl}"
-                printf "${C_CYAN}│${C_RESET}     ${C_GREEN}%-$((MENU_W - 6))s${C_RESET} ${C_CYAN}│${C_RESET}\n" "${vers_display}"
-            else
-                printf "${C_CYAN}│${C_RESET}   ${C_BOLD}%2d)${C_RESET} %-$((MENU_W - 8))s ${C_CYAN}│${C_RESET}\n" "${idx}" "${lbl}"
-                printf "${C_CYAN}│${C_RESET}     ${C_AMBER}%-$((MENU_W - 6))s${C_RESET} ${C_CYAN}│${C_RESET}\n" "${vers_display}"
-            fi
-            printf "${C_CYAN}│${C_RESET} %-$((MENU_W - 1))s ${C_CYAN}│${C_RESET}\n" ""
-        done
-
-        # Extra options: custom path and use-configured-default
-        CUSTOM_OPTION_IDX=$(( ${#MENU_PATH_VALUES[@]} + 1 ))
-        printf "${C_CYAN}├${MENU_HLINE}┤${C_RESET}\n"
-        printf "${C_CYAN}│${C_RESET}   ${C_BOLD}%2d)${C_RESET} %-$((MENU_W - 8))s ${C_CYAN}│${C_RESET}\n" "${CUSTOM_OPTION_IDX}" "Enter a custom upgrade path manually"
-        printf "${C_CYAN}│${C_RESET}     ${C_CYAN}%-$((MENU_W - 6))s${C_RESET} ${C_CYAN}│${C_RESET}\n" "(comma-separated, e.g. 4.14.40,4.15.35)"
-        printf "${C_CYAN}╰${MENU_HLINE}╯${C_RESET}\n"
-        echo ""
-        printf "${C_BOLD}  ${C_GREEN}★${C_RESET}${C_BOLD} = currently configured for cluster '${CLUSTER_NAME}'${C_RESET}\n"
-        echo ""
-
-        SELECTION_VALID=false
-        while [[ "${SELECTION_VALID}" != true ]]; do
-            printf "${C_BOLD}Select upgrade path [1-${CUSTOM_OPTION_IDX}]: ${C_RESET}"
-            read -r MENU_CHOICE
-
-            if [[ "${MENU_CHOICE}" =~ ^[0-9]+$ ]]; then
-                if (( MENU_CHOICE >= 1 && MENU_CHOICE <= ${#MENU_PATH_VALUES[@]} )); then
-                    SELECTED_IDX=$(( MENU_CHOICE - 1 ))
-                    UPGRADE_PATH_RAW="${MENU_PATH_VALUES[$SELECTED_IDX]}"
-                    PATH_SOURCE="Selection #${MENU_CHOICE}: ${MENU_PATH_LABELS[$SELECTED_IDX]}"
-                    SELECTION_VALID=true
-                elif (( MENU_CHOICE == CUSTOM_OPTION_IDX )); then
-                    printf "${C_BOLD}Enter custom upgrade path (comma-separated, e.g. 4.14.40,4.15.35): ${C_RESET}"
-                    read -r UPGRADE_PATH_RAW
-                    if [[ -z "${UPGRADE_PATH_RAW}" ]]; then
-                        msg_err "Custom path cannot be empty."
-                    else
-                        PATH_SOURCE="Custom interactive input"
-                        SELECTION_VALID=true
-                    fi
-                else
-                    msg_warn "Invalid selection '${MENU_CHOICE}'. Enter a number between 1 and ${CUSTOM_OPTION_IDX}."
-                fi
-            else
-                msg_warn "Invalid input '${MENU_CHOICE}'. Enter a number between 1 and ${CUSTOM_OPTION_IDX}."
-            fi
-        done
-
-        # Parse selected path into UPGRADE_HOPS
-        IFS=',' read -ra RAW_HOPS <<< "${UPGRADE_PATH_RAW}"
-        for hop in "${RAW_HOPS[@]}"; do
-            trimmed="$(echo "${hop}" | xargs)"
-            [[ -n "${trimmed}" ]] && UPGRADE_HOPS+=("${trimmed}")
-        done
-
-    else
-        # SKIP_PATH_MENU=true or no paths found in file — fall through to file/interactive resolution below
-        if [[ -f "${VARS_UPGRADE_FILE}" ]]; then
-            PARSED_FROM_FILE=""
-            # Try Python YAML parser first
-            if command -v python3 &>/dev/null; then
-                PARSED_FROM_FILE="$(python3 -c "
-import yaml
-try:
-    with open('${VARS_UPGRADE_FILE}', 'r', encoding='utf-8') as f:
-        data = yaml.safe_load(f) or {}
-    hops = (data.get('cluster_upgrade_paths', {}) or {}).get('${CLUSTER_NAME}', []) or data.get('upgrade_path', [])
-    if isinstance(hops, list) and hops:
-        print(','.join([str(h).strip() for h in hops if str(h).strip()]))
-except Exception:
-    pass
-" 2>/dev/null || true)"
-            elif command -v python &>/dev/null; then
-                PARSED_FROM_FILE="$(python -c "
-import yaml
-try:
-    with open('${VARS_UPGRADE_FILE}', 'r', encoding='utf-8') as f:
-        data = yaml.safe_load(f) or {}
-    hops = (data.get('cluster_upgrade_paths', {}) or {}).get('${CLUSTER_NAME}', []) or data.get('upgrade_path', [])
-    if isinstance(hops, list) and hops:
-        print(','.join([str(h).strip() for h in hops if str(h).strip()]))
-except Exception:
-    pass
-" 2>/dev/null || true)"
-            fi
-
-            # Fallback to awk/sed YAML list parser if python not available
-            if [[ -z "${PARSED_FROM_FILE}" ]]; then
-                PARSED_FROM_FILE="$(awk '
-                    /^upgrade_path:/ { in_path=1; next }
-                    /^[a-zA-Z0-9_]+:/ && in_path { in_path=0 }
-                    in_path && /^[[:space:]]*-[[:space:]]*/ {
-                        sub(/^[[:space:]]*-[[:space:]]*/, "");
-                        gsub(/[\"'\'']/,"");
-                        sub(/[[:space:]]*#.*/, "");
-                        if (length($0) > 0) print $0
-                    }
-                ' "${VARS_UPGRADE_FILE}" | tr '\n' ',' | sed 's/,$//' || true)"
-            fi
-
-            if [[ -n "${PARSED_FROM_FILE}" ]]; then
-                IFS=',' read -ra RAW_HOPS <<< "${PARSED_FROM_FILE}"
-                for hop in "${RAW_HOPS[@]}"; do
-                    trimmed="$(echo "${hop}" | xargs)"
-                    [[ -n "${trimmed}" ]] && UPGRADE_HOPS+=("${trimmed}")
-                done
-                PATH_SOURCE="vars/upgrade.yml"
-            fi
-        fi
-    fi
-fi
-
-# If still empty, prompt interactively
-if [[ ${#UPGRADE_HOPS[@]} -eq 0 ]]; then
-    msg_warn "No upgrade_path configured in ${VARS_UPGRADE_FILE}."
-    printf "${C_BOLD}Enter upgrade path (comma-separated, e.g. 4.14.40,4.15.35): ${C_RESET}"
-    read -r MANUAL_PATH_RAW
-    [[ -z "${MANUAL_PATH_RAW}" ]] && { echo ""; msg_err "Upgrade path cannot be empty. Define it in vars/upgrade.yml or via --path."; exit 3; }
-    IFS=',' read -ra RAW_HOPS <<< "${MANUAL_PATH_RAW}"
-    for hop in "${RAW_HOPS[@]}"; do
-        trimmed="$(echo "${hop}" | xargs)"
-        [[ -n "${trimmed}" ]] && UPGRADE_HOPS+=("${trimmed}")
-    done
-    PATH_SOURCE="Interactive input"
-fi
-
-# Final validation
-if [[ ${#UPGRADE_HOPS[@]} -eq 0 ]]; then
-    msg_err "Upgrade path must contain at least one target version."
-    exit 3
-fi
-
-# Build JSON list for Ansible extra-vars
-UPGRADE_PATH_JSON="["
-for i in "${!UPGRADE_HOPS[@]}"; do
-    [[ $i -gt 0 ]] && UPGRADE_PATH_JSON+=","
-    UPGRADE_PATH_JSON+="\"${UPGRADE_HOPS[$i]}\""
+# ----------------------------------------------------------------------------
+# 1. Tools
+# ----------------------------------------------------------------------------
+for tool in ansible-playbook oc jq curl python3 flock; do
+    command -v "$tool" >/dev/null 2>&1 || die "required tool '$tool' is not installed"
 done
-UPGRADE_PATH_JSON+="]"
-
-msg_ok "Configuration resolved successfully."
-
-# ---------------------------------------------------------------------------
-# Detect Ansible version
-# ---------------------------------------------------------------------------
-if command -v ansible-playbook &>/dev/null; then
-    ANSIBLE_VERSION="$(ansible-playbook --version 2>/dev/null | head -1)"
-else
-    msg_warn "ansible-playbook not found in PATH (will attempt execution anyway)."
-    ANSIBLE_VERSION="system default / PATH lookup"
+SEND_EMAIL=true
+if ! ansible-doc -t module mail >/dev/null 2>&1; then
+    echo "WARN: the Ansible 'mail' module is missing (install the community.general collection); no mails will be sent."
+    SEND_EMAIL=false
 fi
 
-# ---------------------------------------------------------------------------
-# Timestamp + log file path
-# ---------------------------------------------------------------------------
-TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
-LOG_FILE="${LOG_DIR}/${CLUSTER_NAME}_${TIMESTAMP}.txt"
+# ----------------------------------------------------------------------------
+# 2. Clusters and their configured paths (vars/secrets.yml, vars/upgrade.yml)
+# ----------------------------------------------------------------------------
+# One line per cluster: name|tier|path   (tags such as !vault are tolerated)
+CLUSTER_LINES="$(python3 - <<'PY'
+import sys, yaml
+class Loader(yaml.SafeLoader):
+    pass
+Loader.add_multi_constructor("!", lambda loader, suffix, node: None)
+secrets = yaml.load(open("vars/secrets.yml"), Loader=Loader) or {}
+upgrade = yaml.load(open("vars/upgrade.yml"), Loader=Loader) or {}
+paths = upgrade.get("cluster_upgrade_paths") or {}
+for name, c in (secrets.get("clusters") or {}).items():
+    c = c or {}
+    print("{}|{}|{}".format(name, str(c.get("tier", "DEV")).upper(), ",".join(str(v) for v in (paths.get(name) or []))))
+PY
+)" || die "could not read vars/secrets.yml or vars/upgrade.yml (python3 needs PyYAML)"
+[[ -n "$CLUSTER_LINES" ]] || die "no clusters defined in vars/secrets.yml"
+mapfile -t CLUSTER_NAMES < <(cut -d'|' -f1 <<< "$CLUSTER_LINES")
 
-# ---------------------------------------------------------------------------
-# Confirmation summary
-# ---------------------------------------------------------------------------
-echo ""
-BOX_W=72
-HLINE=$(printf '─%.0s' $(seq 1 $BOX_W))
+# How many runs of a cluster logs/ keeps (vars/upgrade.yml log_keep_runs, default 5).
+LOG_KEEP_RUNS="$(python3 - <<'PY'
+import yaml
+class Loader(yaml.SafeLoader):
+    pass
+Loader.add_multi_constructor("!", lambda loader, suffix, node: None)
+upgrade = yaml.load(open("vars/upgrade.yml"), Loader=Loader) or {}
+print(upgrade.get("log_keep_runs", 5))
+PY
+)" || LOG_KEEP_RUNS=5
+[[ "$LOG_KEEP_RUNS" =~ ^[0-9]+$ && "$LOG_KEEP_RUNS" -ge 1 ]] || die "log_keep_runs in vars/upgrade.yml must be a number of 1 or more"
 
-printf "${C_CYAN}╭${HLINE}╮${C_RESET}\n"
-printf "${C_CYAN}│${C_RESET} ${C_BOLD}%-$((BOX_W - 2))s${C_RESET} ${C_CYAN}│${C_RESET}\n" " ARO Cluster Upgrade — Confirmation Summary"
-printf "${C_CYAN}├${HLINE}┤${C_RESET}\n"
+# Whether opt-in forceful draining of stalled worker/infra nodes is enabled (vars/upgrade.yml).
+AUTO_FORCE_DRAIN="$(python3 - <<'PY'
+import yaml
+class Loader(yaml.SafeLoader):
+    pass
+Loader.add_multi_constructor("!", lambda loader, suffix, node: None)
+upgrade = yaml.load(open("vars/upgrade.yml"), Loader=Loader) or {}
+val = upgrade.get("auto_force_drain_stalled_node", False)
+print("true" if str(val).strip().lower() in ("true", "yes", "1") else "false")
+PY
+)" || AUTO_FORCE_DRAIN="false"
 
-print_row() {
-    local label="$1"
-    local value="$2"
-    local max_val_len=$((BOX_W - 19))
-    if [[ ${#value} -gt $max_val_len ]]; then
-        value="${value:0:$((max_val_len - 3))}..."
+# ----------------------------------------------------------------------------
+# 3. Cluster, mode and path
+# ----------------------------------------------------------------------------
+if [[ -z "$CLUSTER" ]]; then
+    $INTERACTIVE || die "--cluster is required when not running in a terminal"
+    echo "Which cluster?"
+    PS3="Number: "
+    select CLUSTER in "${CLUSTER_NAMES[@]}"; do [[ -n "$CLUSTER" ]] && break; done
+fi
+CLUSTER_LINE="$(grep "^${CLUSTER}|" <<< "$CLUSTER_LINES" || true)"
+[[ -n "$CLUSTER_LINE" ]] || die "cluster '$CLUSTER' is not in vars/secrets.yml (known: ${CLUSTER_NAMES[*]})"
+TIER="$(cut -d'|' -f2 <<< "$CLUSTER_LINE")"
+CONFIGURED_PATH="$(cut -d'|' -f3 <<< "$CLUSTER_LINE")"
+
+if [[ -z "$MODE" ]]; then
+    MODE="upgrade"
+    if $INTERACTIVE; then
+        echo "What should this run do?"
+        PS3="Number: "
+        select MODE in "upgrade" "dry-run" "pre-check" "post-check"; do [[ -n "$MODE" ]] && break; done
     fi
-    printf "${C_CYAN}│${C_RESET} %-16s %-${max_val_len}s ${C_CYAN}│${C_RESET}\n" "$label" "$value"
-}
-
-print_row "Cluster:" "${CLUSTER_NAME} (${CLUSTER_SOURCE})"
-print_row "Upgrade path:" "${UPGRADE_HOPS[*]} (${PATH_SOURCE})"
-print_row "Hops:" "${#UPGRADE_HOPS[@]}"
-print_row "Dry run:" "${DRY_RUN}"
-print_row "Log file:" "logs/$(basename "${LOG_FILE}")"
-print_row "Ansible:" "${ANSIBLE_VERSION}"
-
-printf "${C_CYAN}╰${HLINE}╯${C_RESET}\n"
-echo ""
-
-if [[ "${AUTO_YES}" != true ]]; then
-    printf "${C_BOLD}Proceed with the above configuration? [y/N]: ${C_RESET}"
-    read -r CONFIRM
-    case "${CONFIRM}" in
-        [yY]|[yY][eE][sS]) ;;
-        *)
-            echo ""
-            msg_warn "Cancelled by user."
-            exit 2
-            ;;
-    esac
 fi
 
-# ---------------------------------------------------------------------------
-# Build extra-vars (JSON object format ensures Ansible parses lists natively)
-# ---------------------------------------------------------------------------
-if [[ "${DRY_RUN}" == true ]]; then
-    EXTRA_VARS="{\"cluster_name\":\"${CLUSTER_NAME}\",\"upgrade_path\":${UPGRADE_PATH_JSON},\"dry_run\":true}"
-else
-    EXTRA_VARS="{\"cluster_name\":\"${CLUSTER_NAME}\",\"upgrade_path\":${UPGRADE_PATH_JSON},\"dry_run\":false}"
+if [[ "$MODE" == "post-check" ]]; then
+    HOPS=""
+elif [[ -z "$HOPS" ]]; then
+    HOPS="$CONFIGURED_PATH"
+    if $INTERACTIVE; then
+        read -r -p "Upgrade path [${HOPS:-none configured}] (Enter to accept, or type X.Y.Z,X.Y.Z): " ANSWER || true
+        [[ -n "${ANSWER:-}" ]] && HOPS="$ANSWER"
+    fi
+    [[ -n "$HOPS" ]] || die "no upgrade path: use --path or set cluster_upgrade_paths.$CLUSTER in vars/upgrade.yml"
 fi
+HOPS="$(tr -d ' ' <<< "$HOPS")"
+[[ -z "$HOPS" || "$HOPS" =~ ^[0-9]+\.[0-9]+\.[0-9]+(,[0-9]+\.[0-9]+\.[0-9]+)*$ ]] || die "path '$HOPS' must look like 4.15.35,4.16.18"
 
-# ---------------------------------------------------------------------------
-# Execution + logging
-# ---------------------------------------------------------------------------
-msg_step "Execution Phase"
-msg_ok "Starting upgrade automation for cluster '${C_BOLD}${CLUSTER_NAME}${C_RESET}'..."
-echo ""
-
-PLAYBOOK="${SCRIPT_DIR}/main.yml"
-START_TIME=$(date +%s)
-
-# Run ansible-playbook; tee live output to log file.
-PLAYBOOK_RC=0
-ansible-playbook "${PLAYBOOK}" \
-    -e "${EXTRA_VARS}" \
-    2>&1 | tee "${LOG_FILE}" || PLAYBOOK_RC=${PIPESTATUS[0]}
-
-# If PIPESTATUS didn't capture it (some bash versions), fall back
-if [[ ${PLAYBOOK_RC} -eq 0 && ${PIPESTATUS[0]:-0} -ne 0 ]]; then
-    PLAYBOOK_RC=${PIPESTATUS[0]}
-fi
-
-END_TIME=$(date +%s)
-DURATION=$((END_TIME - START_TIME))
-DURATION_STR=$(printf '%02dh:%02dm:%02ds\n' $(($DURATION/3600)) $(($DURATION%3600/60)) $(($DURATION%60)))
-
-# ---------------------------------------------------------------------------
-# Map exit codes to named classes
-# ---------------------------------------------------------------------------
-msg_step "Completion Phase"
-case ${PLAYBOOK_RC} in
-    0)
-        msg_ok "Upgrade automation completed successfully for cluster '${C_BOLD}${CLUSTER_NAME}${C_RESET}'."
-        ;;
-    10)
-        msg_err "Prevalidation failure (exit 10). Check report in ${OUTPUT_DIR}."
-        ;;
-    20)
-        msg_err "Upgrade / phase failure (exit 20). Check log: ${LOG_FILE}"
-        ;;
-    30)
-        msg_err "Timeout (exit 30). A monitoring loop exceeded its deadline."
-        ;;
-    *)
-        msg_err "Unexpected error (exit ${PLAYBOOK_RC}). Check log: ${LOG_FILE}"
-        PLAYBOOK_RC=99
-        ;;
+# ----------------------------------------------------------------------------
+# 4. Show what will happen and confirm
+# ----------------------------------------------------------------------------
+DRAIN_NOTE=""
+[[ "$AUTO_FORCE_DRAIN" == "true" ]] && DRAIN_NOTE=", forceful drain of stalled worker/infra nodes (auto_force_drain_stalled_node)"
+case "$MODE" in
+    upgrade)    CHANGES="YES - pre-upgrade changes (unpause pools, cgroup v2 - nodes may reboot, operator approvals, admin-ack), channel + admin-ack + update per hop${DRAIN_NOTE}, operator approvals, Developer perspective" ;;
+    pre-check)  CHANGES="MAYBE - only what is needed: unpause pools, cgroup v2 (nodes reboot), pending operator approvals, admin-ack${DRAIN_NOTE}; no cluster update" ;;
+    *)          CHANGES="no - read-only" ;;
 esac
+echo
+echo "  Cluster : $CLUSTER ($TIER)"
+echo "  Mode    : $MODE"
+echo "  Path    : ${HOPS:-current version}"
+echo "  Changes : $CHANGES"
+echo
 
-echo ""
-msg_info "Execution time: ${DURATION_STR}"
-msg_info "Log written to: ${LOG_FILE}"
-echo ""
+if [[ "$TIER" == PROD* && ( "$MODE" == "upgrade" || "$MODE" == "pre-check" ) ]]; then
+    $INTERACTIVE || die "a PROD run that changes the cluster must be confirmed in a terminal" 2
+    read -r -p "PRODUCTION cluster. Type UPGRADE to continue: " ANSWER || true
+    [[ "${ANSWER:-}" == "UPGRADE" ]] || die "cancelled" 2
+elif ! $YES; then
+    $INTERACTIVE || die "not running in a terminal: add --yes to confirm" 2
+    read -r -p "Continue? [y/N]: " ANSWER || true
+    [[ "${ANSWER:-}" =~ ^[yY] ]] || die "cancelled" 2
+fi
 
-exit ${PLAYBOOK_RC}
+# ----------------------------------------------------------------------------
+# 5. One run per cluster at a time
+# ----------------------------------------------------------------------------
+# Why: flock is released by the kernel when this script ends, even if it is killed,
+#      so a stale lock cannot block the next run.
+LOCK_FILE="/tmp/aro-upgrade-${CLUSTER}.lock"
+exec 9>>"$LOCK_FILE"
+flock -n 9 || die "cluster '$CLUSTER' is already being worked on by PID $(cat "$LOCK_FILE" 2>/dev/null) ($LOCK_FILE)"
+echo "$$" > "$LOCK_FILE"
+
+# ----------------------------------------------------------------------------
+# 6. Keep the logs of this cluster's last runs
+# ----------------------------------------------------------------------------
+# Why: the log of a failed run must still be there after the run is started again.
+#      logs/ keeps the last LOG_KEEP_RUNS runs of this cluster, this run included
+#      (a run is its .txt, .csv and .status files); older runs of this cluster are
+#      deleted. Logs of other clusters are left alone (each cluster keeps its own).
+#      Reports (output/) and baseline snapshots (snapshots/) are never deleted.
+mapfile -t OLD_RUNS < <(
+    for old_log in logs/"${CLUSTER}"_*; do
+        [[ -f "$old_log" ]] || continue
+        rest="${old_log#logs/"${CLUSTER}"_}"
+        if [[ "$rest" =~ ^([0-9]{8}_[0-9]{6})\.[a-z]+$ ]]; then
+            echo "${BASH_REMATCH[1]}"
+        fi
+    done | sort -u -r
+)
+for ((i = LOG_KEEP_RUNS - 1; i < ${#OLD_RUNS[@]}; i++)); do
+    rm -f -- "logs/${CLUSTER}_${OLD_RUNS[$i]}".*
+done
+
+# ----------------------------------------------------------------------------
+# 7. Run main.yml
+# ----------------------------------------------------------------------------
+TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
+LOG_FILE="logs/${CLUSTER}_${TIMESTAMP}.txt"
+STATUS_FILE="logs/${CLUSTER}_${TIMESTAMP}.status"
+REPORT_FILE="output/${CLUSTER}_${TIMESTAMP}_report.html"
+
+# Why: extra vars go in as one JSON object; key=value pairs would turn the path list
+#      into a string.
+EXTRA_VARS="$(python3 -c '
+import json, sys
+cluster, hops, mode, ts, send_email, mail_to = sys.argv[1:7]
+data = {"cluster_name": cluster, "upgrade_path": [h for h in hops.split(",") if h],
+        "run_mode": mode, "run_timestamp": ts}
+if send_email != "true":
+    data["send_email"] = False
+if mail_to:
+    data["mail_to_cli"] = [m.strip() for m in mail_to.split(",") if m.strip()]
+print(json.dumps(data))
+' "$CLUSTER" "$HOPS" "$MODE" "$TIMESTAMP" "$SEND_EMAIL" "$MAIL_TO")"
+
+export ANSIBLE_RETRY_FILES_ENABLED=False
+export ANSIBLE_LOCALHOST_WARNING=False
+
+echo "Running main.yml - console log: $LOG_FILE"
+set +e
+ansible-playbook main.yml -e "$EXTRA_VARS" ${VERBOSE[@]+"${VERBOSE[@]}"} 2>&1 | tee -a "$LOG_FILE"
+RC="${PIPESTATUS[0]}"
+set -e
+
+# ----------------------------------------------------------------------------
+# 8. Result and exit code
+# ----------------------------------------------------------------------------
+echo
+if [[ "$RC" -eq 0 ]]; then
+    EXIT_CODE=0
+    echo "RESULT : SUCCESS ($MODE on $CLUSTER)"
+else
+    EXIT_CODE="$(grep -m1 '^exit_code=' "$STATUS_FILE" 2>/dev/null | cut -d= -f2 || true)"
+    [[ "$EXIT_CODE" =~ ^[0-9]+$ ]] || EXIT_CODE=99
+    echo "RESULT : FAILED with exit code $EXIT_CODE ($MODE on $CLUSTER)"
+    grep -m1 '^reason=' "$STATUS_FILE" 2>/dev/null | cut -d= -f2- | sed 's/^/REASON : /' || true
+fi
+[[ -f "$REPORT_FILE" ]] && echo "REPORT : $REPORT_FILE"
+echo "LOG    : $LOG_FILE"
+exit "$EXIT_CODE"
