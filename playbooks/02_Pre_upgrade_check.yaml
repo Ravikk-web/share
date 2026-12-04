@@ -59,6 +59,6 @@
   fail:
     msg: >-
       {{ preval_blockers | length }} blocking precheck(s) on '{{ cluster_name }}':
-      {% for c in preval_blockers %}Check {{ '%02d' | format(c.num) }} {{ c.name }}: {{ c.observed | truncate(300) }}{% if not loop.last %} | {% endif %}{% endfor %}.
+      {% for c in preval_blockers %}Check {{ '%02d' | format(c.num) }} {{ c.name }}: {{ c.observed | truncate(300) | trim | regex_replace('[.]+$', '') }}{% if not loop.last %} | {% endif %}{% endfor %}.
       Nothing on the cluster was changed and no upgrade was started.
   when: preval_blockers | length > 0

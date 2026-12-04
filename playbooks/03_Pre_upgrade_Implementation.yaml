@@ -170,6 +170,6 @@
   fail:
     msg: >-
       {{ preimpl_blockers | length }} blocking precheck(s) on '{{ cluster_name }}' after the Phase 03 changes:
-      {% for c in preimpl_blockers %}Check {{ '%02d' | format(c.num) }} {{ c.name }} [{{ c.status }}]: {{ c.observed | truncate(300) }}{% if not loop.last %} | {% endif %}{% endfor %}.
+      {% for c in preimpl_blockers %}Check {{ '%02d' | format(c.num) }} {{ c.name }} [{{ c.status }}]: {{ c.observed | truncate(300) | trim | regex_replace('[.]+$', '') }}{% if not loop.last %} | {% endif %}{% endfor %}.
       No hop was started.
   when: preimpl_blockers | length > 0

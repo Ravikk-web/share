@@ -24,24 +24,43 @@
 # auto_apply_admin_acks is false, or if Upgradeable stays False after the ack while
 # the next hop is a minor hop. It refuses to run in a dry run.
 # Outputs: admin_ack_check_status / admin_ack_check_observed (evaluate),
-#          admin_ack_required_keys, admin_acks_applied (apply)
+#          admin_ack_required_keys, admin_ack_later_minor_hops, admin_acks_applied (apply)
 # ============================================================================
 
 # ----------------------------------------------------------------------------
 # 1. Read the cluster state
 # ----------------------------------------------------------------------------
 # Why: three JSON lines: ClusterVersion summary, admin-gates keys, admin-acks data.
-#      A missing ConfigMap reads as [] / {}.
+#      A missing (NotFound) ConfigMap reads as [] / {}; other errors (RBAC, network)
+#      fail loudly so Ansible retries them instead of masking them as empty.
 - name: "Admin-ack: Read ClusterVersion, admin-gates and admin-acks"
   shell: |
     set -o pipefail
-    oc get clusterversion version -o json | jq -c '{
+    tmpd="$(mktemp -d)"
+    trap 'rm -rf "$tmpd"' EXIT
+    read_cm() {
+      local ns="$1" name="$2" out="$tmpd/$2.json" err="$tmpd/$2.err"
+      if oc get configmap "$name" -n "$ns" -o json >"$out" 2>"$err"; then
+        return 0
+      fi
+      if grep -qE 'NotFound|configmaps? .* not found' "$err"; then
+        echo '{}' >"$out"
+        return 0
+      fi
+      cat "$err" >&2
+      return 1
+    }
+    oc get clusterversion version -o json >"$tmpd/cv.json" 2>"$tmpd/cv.err" || { cat "$tmpd/cv.err" >&2; exit 1; }
+    jq -c '{
       current_version: ((((.status.history // []) | map(select(.state == "Completed")) | .[0].version) // .status.desired.version) // ""),
       upgradeable: ((((.status.conditions // []) | map(select(.type == "Upgradeable")) | .[0]) // {})
-                    | {status: ((.status // "True") | tostring), reason: (.reason // ""), message: (.message // "")})
-    }'
-    (oc get configmap admin-gates -n openshift-config-managed -o json 2>/dev/null || echo '{}') | jq -c '(.data // {}) | keys'
-    (oc get configmap admin-acks -n openshift-config -o json 2>/dev/null || echo '{}') | jq -c '(.data // {})'
+                    | {status: (if (has("status") and ((.status != null) and (.status != ""))) then (.status | tostring) else "True" end),
+                       reason: (.reason // ""), message: (.message // "")})
+    }' "$tmpd/cv.json" || exit 1
+    read_cm openshift-config-managed admin-gates || exit 1
+    jq -c '(.data // {}) | keys' "$tmpd/admin-gates.json" || exit 1
+    read_cm openshift-config admin-acks || exit 1
+    jq -c '(.data // {})' "$tmpd/admin-acks.json" || exit 1
   args:
     executable: /bin/bash
   register: admin_ack_raw
@@ -56,6 +75,7 @@
     admin_ack_current_minor: "{{ (_cv.current_version | string).split('.')[0:2] | join('.') }}"
     admin_ack_upgradeable: "{{ _cv.upgradeable }}"
     admin_ack_minor_hop: "{{ _bump_minors | length > 0 }}"
+    admin_ack_later_minor_hops: "{{ _bump_minors | length > 1 }}"
     admin_ack_first_hop_is_minor: >-
       {%- set cur = (_cv.current_version | string).split('.') -%}
       {%- set ahead = [] -%}
@@ -115,8 +135,8 @@
          else ('FAIL' if (admin_ack_first_hop_is_minor | bool) else 'WARN'))) }}
     admin_ack_check_observed: >-
       {{ api_usage_summary }}.
-      {{ ('Admin-ack needed before the ' ~ admin_ack_current_minor ~ ' minor hop: ' ~ (admin_ack_required_keys | join(', '))
-          ~ (' - applied automatically before the upgrade (Phase 03).' if (auto_apply_admin_acks | default(true) | bool) else ' - auto_apply_admin_acks is false; acknowledge it by hand.'))
+      {{ ('Admin-ack needed on ' ~ admin_ack_current_minor ~ ' before upgrading: ' ~ (admin_ack_required_keys | join(', '))
+          ~ (' - applied automatically before the upgrade (Phase 03).' if (auto_apply_admin_acks | default(true) | bool) else ' - auto_apply_admin_acks is false; acknowledge by hand.'))
          if (admin_ack_required_keys | length > 0)
          else ('No admin-ack pending for the current minor ' ~ admin_ack_current_minor ~ '.' if (admin_ack_minor_hop | bool)
                else 'No minor-version hop in the path; no admin-ack needed.') }}
@@ -126,8 +146,7 @@
   vars:
     _ack_only: >-
       {{ (admin_ack_upgradeable.status | string | lower) != 'false'
-         or (admin_ack_upgradeable.reason == 'AdminAckRequired')
-         or ((admin_ack_required_keys | length > 0) and (admin_ack_upgradeable.reason == 'MultipleReasons')) }}
+         or ((admin_ack_upgradeable.reason == 'AdminAckRequired') and (admin_ack_required_keys | length > 0)) }}
   when: admin_ack_mode == 'evaluate'
 
 # ----------------------------------------------------------------------------
@@ -155,8 +174,10 @@
   fail:
     msg: >-
       {{ admin_ack_label | default('Hop') }} needs admin-ack key(s) {{ admin_ack_required_keys | join(', ') }} and
-      auto_apply_admin_acks is false. Apply them with
-      oc -n openshift-config patch cm admin-acks --type=merge -p '{"data":{"<key>":"true"}}' and run the same command again.
+      auto_apply_admin_acks is false. Apply them with:
+      oc -n openshift-config get cm admin-acks >/dev/null 2>&1 || oc -n openshift-config create cm admin-acks;
+      oc -n openshift-config patch cm admin-acks --type=merge -p '{"data":{"<key>":"true"}}'
+      and run the same command again.
   when:
     - admin_ack_mode == 'apply'
     - admin_ack_required_keys | length > 0
@@ -188,7 +209,7 @@
     admin_acks_applied: >-
       {%- set out = [] -%}
       {%- for k in admin_ack_required_keys -%}{%- set _ = out.append({'key': k, 'hop': admin_ack_label | default('hop'), 'phase': current_phase}) -%}{%- endfor -%}
-      {{ admin_acks_applied + out }}
+      {{ (admin_acks_applied | default([])) + out }}
   when:
     - admin_ack_mode == 'apply'
     - admin_ack_required_keys | length > 0
@@ -213,9 +234,17 @@
   shell: |
     set -o pipefail
     deadline=$((SECONDS + {{ (admin_ack_clear_timeout_seconds | default(300) | int) if (admin_ack_required_keys | length > 0) else 0 }}))
+    delay={{ oc_command_retry_delay | default(10) | int }}
     while :; do
-      state="$(oc get clusterversion version -o json | jq -r '(((.status.conditions // []) | map(select(.type == "Upgradeable")) | .[0]) // {}) | "\((.status // "True") | tostring)|\(.reason // "")|\(.message // "")"')" || state="Unknown||query failed"
-      case "$state" in True*) break ;; esac
+      state="Unknown||query failed"
+      for try in 1 2 3; do
+        if out="$(oc get clusterversion version -o json | jq -r '(((.status.conditions // []) | map(select(.type == "Upgradeable")) | .[0]) // {}) | "\(if (has("status") and ((.status != null) and (.status != ""))) then (.status | tostring) else "True" end)|\(.reason // "")|\(.message // "")"')" && [ -n "$out" ]; then
+          state="$out"
+          break
+        fi
+        [ "$try" -lt 3 ] && [ "$delay" -gt 0 ] && sleep "$delay"
+      done
+      case "$state" in True*|true*) break ;; esac
       [ "$SECONDS" -ge "$deadline" ] && break
       sleep 15
     done
@@ -233,9 +262,9 @@
   fail:
     msg: >-
       {{ admin_ack_label | default('Hop') }}: ClusterVersion reports Upgradeable=False
-      ({{ admin_ack_wait_raw.stdout.split('|')[1] | default('') }}): {{ admin_ack_wait_raw.stdout.split('|')[2:] | join('|') | truncate(500) }}.
+      ({{ admin_ack_wait_raw.stdout.split('|')[1] | default('') }}): {{ admin_ack_wait_raw.stdout.split('|')[2:] | join('|') | truncate(500) | trim | regex_replace('[.]+$', '') }}.
       A minor-version update cannot start until this clears.
   when:
     - admin_ack_mode == 'apply'
     - admin_ack_first_hop_is_minor | bool
-    - not ((admin_ack_wait_raw.stdout | default('True')).startswith('True'))
+    - not ((admin_ack_wait_raw.stdout | default('True') | string | lower).startswith('true'))

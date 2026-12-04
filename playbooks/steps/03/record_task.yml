@@ -55,5 +55,5 @@
   fail:
     msg: >-
       Phase 03 task {{ task_num }} ({{ task_name }}) on '{{ cluster_name }}' [{{ task_status }}]:
-      {{ preimpl_tasks[-1].observed }}. No hop was started.
+      {{ preimpl_tasks[-1].observed | trim | regex_replace('[.]+$', '') }}. No hop was started.
   when: task_status in ['FAIL', 'FIX-FAILED']

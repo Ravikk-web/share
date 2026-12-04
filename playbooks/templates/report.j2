@@ -104,7 +104,7 @@ Standalone page: max-width 1080px, no external resources, details expand when pr
 {% if forced_node_drains | default([]) | length > 0 %}
 <section>
   <h2>Forced node drains</h2>
-  <p class="meta"><code>auto_force_drain_stalled_node</code> was enabled: worker/infra nodes stuck <code>SchedulingDisabled</code> and draining for {{ node_stall_threshold_minutes | default(30) }} min were forcefully drained once with <code>--disable-eviction --timeout={{ force_drain_timeout_seconds | default(300) }}s</code>.</p>
+  <p class="meta"><code>auto_force_drain_stalled_node</code> was enabled: worker/infra nodes stuck <code>SchedulingDisabled</code> and draining for {{ node_stall_threshold_minutes | default(30) }} min were forcefully drained once with <code>--disable-eviction --timeout={{ [force_drain_timeout_seconds | default(300) | int, 1] | max }}s</code>.</p>
   <table>
     <tr><th>Node</th><th>Watch</th><th>Stuck for</th><th>Result</th><th>Detail</th></tr>
     {%- for d in forced_node_drains %}

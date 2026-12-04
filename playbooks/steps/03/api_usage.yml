@@ -21,25 +21,40 @@
          else ('No API removals in scope' if (api_usage_releases | length == 0) else '') }}
 
 # Why: jq 1.5-safe - explicit parentheses, `any` over a mapped list, sort_by + reverse.
+#      In-shell 3-attempt transient retry keeps failed_when: false so Check 07 records FAIL
+#      cleanly when all attempts fail, never passing on unreadable data.
 #      Output: [{api, removed_in, users: [{username, user_agent, count}]}], ignored users removed.
 - name: "API usage: Read APIRequestCount for APIs removed in {{ api_usage_releases | join(', ') }}"
   shell: |
     set -o pipefail
-    oc get apirequestcounts -o json | jq -c \
-      --argjson rels {{ api_usage_releases | to_json | quote }} \
-      --argjson ignore {{ api_usage_ignore_users | default([]) | to_json | quote }} '
-      [ .items[]?
-        | select(((.status.removedInRelease // "") as $r | ($rels | map(. == $r) | any)))
-        | { api: .metadata.name,
-            removed_in: .status.removedInRelease,
-            users: [ .status.last24h[]?.byNode[]?.byUser[]?
-                     | select(((.username // "") as $u | (($ignore | map(. == $u) | any) | not)))
-                     | { username: (.username // "unknown"), user_agent: (.userAgent // ""), count: (.requestCount // 0) } ] }
-        | .users = (.users
-                    | group_by(.username + "|" + .user_agent)
-                    | map({ username: .[0].username, user_agent: .[0].user_agent, count: (map(.count) | add) })
-                    | sort_by(.count) | reverse)
-        | select((.users | length) > 0) ]'
+    tmpd="$(mktemp -d)"
+    trap 'rm -rf "$tmpd"' EXIT
+    delay={{ oc_command_retry_delay | default(10) | int }}
+    for try in 1 2 3; do
+      if oc get apirequestcounts -o json >"$tmpd/arc.json" 2>"$tmpd/err" && \
+         jq -c \
+           --argjson rels {{ api_usage_releases | to_json | quote }} \
+           --argjson ignore {{ api_usage_ignore_users | default([]) | to_json | quote }} '
+           [ (.items // [])[]
+             | select(((.status.removedInRelease // "") as $r | ($rels | map(. == $r) | any)))
+             | { api: .metadata.name,
+                 removed_in: .status.removedInRelease,
+                 users: [ (.status.last24h // [])[] | (.byNode // [])[] | (.byUser // [])[]
+                          | select(((.username // "") as $u | (($ignore | map(. == $u) | any) | not)))
+                          | { username: (.username // "unknown"), user_agent: (.userAgent // ""), count: (.requestCount // 0) } ] }
+             | .users = (.users
+                         | group_by(.username + "|" + .user_agent)
+                         | map({ username: .[0].username, user_agent: .[0].user_agent, count: (map(.count) | add) })
+                         | sort_by(.count) | reverse)
+             | select((.users | length) > 0) ]' "$tmpd/arc.json" >"$tmpd/out.json" 2>>"$tmpd/err" && \
+         [ -s "$tmpd/out.json" ]; then
+        cat "$tmpd/out.json"
+        exit 0
+      fi
+      [ "$try" -lt 3 ] && [ "$delay" -gt 0 ] && sleep "$delay"
+    done
+    cat "$tmpd/err" >&2
+    exit 1
   args:
     executable: /bin/bash
   register: api_usage_raw

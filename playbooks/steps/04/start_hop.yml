@@ -63,7 +63,7 @@
           else {edge: "NOT_OFFERED", retrieved: ((cond("RetrievedUpdates").status // "Unknown") | tostring),
                 message: ((cond("RetrievedUpdates").message // "") | .[0:300])} end')" \
         || state='{"edge":"QUERY_FAILED"}'
-      case "$state" in *'"RECOMMENDED"'*|*'"CONDITIONAL"'*) break ;; esac
+      case "$state" in *'"edge":"RECOMMENDED"'*|*'"edge":"CONDITIONAL"'*) break ;; esac
       [ "$SECONDS" -ge "$deadline" ] && break
       sleep 15
     done

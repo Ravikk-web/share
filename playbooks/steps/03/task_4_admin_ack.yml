@@ -61,12 +61,12 @@
       {%- if not (admin_ack_minor_hop | bool) -%}
       No minor-version hop left in the path; no admin-ack needed.
       {%- elif dry_run | bool -%}
-      Dry run: {{ ('would set ' ~ (admin_ack_required_keys | join(', ')) ~ ' in openshift-config/admin-acks. ') if (admin_ack_required_keys | length > 0) else 'no admin-ack pending for ' ~ admin_ack_current_minor ~ '. ' }}{{ admin_ack_check_observed | trim }}
+      Dry run: {{ (('would set ' ~ (admin_ack_required_keys | join(', ')) ~ ' in openshift-config/admin-acks. ') if (auto_apply_admin_acks | default(true) | bool) else ('admin-ack needed (' ~ (admin_ack_required_keys | join(', ')) ~ '), but auto_apply_admin_acks is false. ')) if (admin_ack_required_keys | length > 0) else ('no admin-ack pending for ' ~ admin_ack_current_minor ~ '. ') }}{{ admin_ack_check_observed | trim }}
       {%- elif t4_set | length > 0 -%}
-      Set {{ t4_set | join(', ') }} in openshift-config/admin-acks for the {{ admin_ack_current_minor }} minor hop;
+      Set {{ t4_set | join(', ') }} in openshift-config/admin-acks on {{ admin_ack_current_minor }} before upgrading;
       {{ 'ClusterVersion is Upgradeable=True' if (admin_ack_first_hop_is_minor | bool) else 'Upgradeable is checked again right before the minor hop' }}.
       Removed-API check: {{ api_usage_summary }}. {{ rollout_result | default('') }}.
       {%- else -%}
       No admin-ack pending for {{ admin_ack_current_minor }}. Removed-API check: {{ api_usage_summary }}.
       {%- endif %}
-      {{ 'An admin-ack a later minor hop needs is applied right before that hop.' if (admin_ack_minor_hop | bool) else '' }}
+      {{ 'An admin-ack a later minor hop needs is applied right before that hop.' if (admin_ack_later_minor_hops | default(false) | bool) else '' }}

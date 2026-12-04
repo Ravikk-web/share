@@ -20,18 +20,27 @@
 #          progress_forced_drains, and forced_node_drains.
 # ============================================================================
 
-- name: "Force drain ({{ drain_node.name }}): Guard and drain stalled node"
-  when:
-    - auto_force_drain_stalled_node | default(false) | bool
-    - not (dry_run | default(false) | bool)
-    - (drain_node.role | default('worker')) != 'master'
-    - (drain_node.pool | default('worker')) != 'master'
-    - drain_node.name not in (force_drain_attempted | default([]))
+# Why: compute eligibility into a static fact before the block because Ansible
+#      re-evaluates a block's `when:` on every task inside it; appending
+#      drain_node.name to force_drain_attempted in "Record outcome" would
+#      otherwise cause "Log outcome" and "Show result" to be skipped.
+- name: "Force drain ({{ (drain_node | default({})).name | default('unknown') }}): Check eligibility"
+  set_fact:
+    _fd_run: >-
+      {{ (auto_force_drain_stalled_node | default(false) | bool)
+         and not (dry_run | default(false) | bool)
+         and (((drain_node | default({})).name | default('', true) | string | length) > 0)
+         and (((drain_node | default({})).role | default('master', true) | string | lower) not in ['master', 'control-plane'])
+         and (((drain_node | default({})).pool | default('master', true) | string | lower) not in ['master', 'control-plane'])
+         and (((drain_node | default({})).name | default('', true)) not in (force_drain_attempted | default([]))) }}
+
+- name: "Force drain ({{ (drain_node | default({})).name | default('unknown') }}): Guard and drain stalled node"
+  when: _fd_run | bool
   block:
     # Why: --disable-eviction deletes pods bypassing PodDisruptionBudgets; native
     #      --timeout aborts after 5 min (300s) and outer GNU timeout prevents oc
     #      from hanging the Ansible task indefinitely.
-    - name: "Force drain ({{ drain_node.name }}): Run oc adm drain"
+    - name: "Force drain ({{ (drain_node | default({})).name | default('unknown') }}): Run oc adm drain"
       shell: |
         set -o pipefail
         node={{ drain_node.name | quote }}
@@ -43,7 +52,7 @@
       changed_when: force_drain_raw.rc == 0
       failed_when: false
 
-    - name: "Force drain ({{ drain_node.name }}): Build drain record"
+    - name: "Force drain ({{ (drain_node | default({})).name | default('unknown') }}): Build drain record"
       set_fact:
         force_drain_record:
           node: "{{ drain_node.name }}"
@@ -63,14 +72,14 @@
                ~ ((': ' ~ (((force_drain_raw.stdout_lines | default([]))[-4:] | join(' | ')) | regex_replace('[\r\n]+', ' ') | trim | truncate(260)))
                   if (((force_drain_raw.stdout_lines | default([]))[-4:] | join(' | ') | trim | length) > 0) else '') }}
 
-    - name: "Force drain ({{ drain_node.name }}): Record outcome"
+    - name: "Force drain ({{ (drain_node | default({})).name | default('unknown') }}): Record outcome"
       set_fact:
         force_drain_attempted: "{{ (force_drain_attempted | default([])) + [drain_node.name] }}"
         watch_forced_drains: "{{ (watch_forced_drains | default([])) + [force_drain_record] }}"
-        progress_forced_drains: "{{ (watch_forced_drains | default([])) + [force_drain_record] }}"
+        progress_forced_drains: "{{ (progress_forced_drains | default([])) + [force_drain_record] }}"
         forced_node_drains: "{{ (forced_node_drains | default([])) + [force_drain_record] }}"
 
-    - name: "Force drain ({{ drain_node.name }}): Log outcome"
+    - name: "Force drain ({{ (drain_node | default({})).name | default('unknown') }}): Log outcome"
       include_tasks: "{{ playbook_dir }}/steps/common/log_event.yml"
       vars:
         event_status: "{{ 'AUTO-FIX' if force_drain_record.status == 'AUTO-FIXED' else 'FIX-FAILED' }}"
@@ -78,6 +87,6 @@
         event_reason: "{{ force_drain_record.status }} after {{ force_drain_record.minutes_stuck }} min stuck draining"
         event_observed: "{{ force_drain_record.detail }}"
 
-    - name: "Force drain ({{ drain_node.name }}): Show result"
+    - name: "Force drain ({{ (drain_node | default({})).name | default('unknown') }}): Show result"
       debug:
         msg: "[{{ force_drain_record.status }}] {{ force_drain_record.detail }}"
